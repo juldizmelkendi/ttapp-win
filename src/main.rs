@@ -1121,7 +1121,7 @@ impl Backend {
                                     for upd in arr {
                                         let upd_id = upd.get("update_id").and_then(|v| v.as_i64()).unwrap_or(0);
                                         let go = {
-                                            let mut d = this.disk.lock().unwrap();
+                                            let d = this.disk.lock().unwrap();
                                             let mut inf = this.inflight.lock().unwrap();
                                             if d.processed_ids.contains(&upd_id) || inf.contains(&upd_id) {
                                                 false
@@ -2311,7 +2311,8 @@ async fn recognize_audd_bytes(
 }
 
 fn build_buttons(artist: &str, title: &str, apple: &str, spotify: &str) -> Value {
-    let q = urlencoding::encode(&format!("{} {}", artist, title));
+    let raw_q = format!("{} {}", artist, title);
+    let q = urlencoding::encode(&raw_q);
     let am = if apple.is_empty() {
         format!("https://music.apple.com/search?term={}", q)
     } else {
@@ -2357,7 +2358,7 @@ fn make_tray_icon() -> Option<Icon> {
 fn card_frame() -> egui::Frame {
     egui::Frame::none()
         .fill(palette::CARD)
-        .stroke(egui::Stroke::new(1.0, palette::BORDER))
+        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER))
         .rounding(egui::Rounding::same(18.0))
         .inner_margin(egui::Margin::same(14.0))
 }
@@ -2365,7 +2366,7 @@ fn card_frame() -> egui::Frame {
 fn hero_frame() -> egui::Frame {
     egui::Frame::none()
         .fill(palette::SURFACE)
-        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 64, 96)))
+        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 64, 96)))
         .rounding(egui::Rounding::same(22.0))
         .inner_margin(egui::Margin::same(16.0))
 }
@@ -2373,7 +2374,7 @@ fn hero_frame() -> egui::Frame {
 fn stat_card(ui: &mut egui::Ui, label: &str, value: String, accent: egui::Color32) {
     egui::Frame::none()
         .fill(palette::CARD)
-        .stroke(egui::Stroke::new(1.0, palette::BORDER))
+        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER))
         .rounding(egui::Rounding::same(16.0))
         .inner_margin(egui::Margin::symmetric(12.0, 10.0))
         .show(ui, |ui| {
@@ -2442,7 +2443,7 @@ impl BotApp {
         visuals.widgets.active.bg_fill = palette::GEMINI_BLUE;
         visuals.widgets.active.rounding = egui::Rounding::same(12.0);
         visuals.selection.bg_fill = palette::BLUE_BG;
-        visuals.selection.stroke = egui::Stroke::new(1.0, palette::GEMINI_BLUE);
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, palette::GEMINI_BLUE);
         cc.egui_ctx.set_visuals(visuals);
 
         let backend = Backend::new();
@@ -2540,7 +2541,7 @@ impl eframe::App for BotApp {
             .frame(
                 egui::Frame::none()
                     .fill(palette::SURFACE)
-                    .stroke(egui::Stroke::new(1.0, palette::BORDER))
+                    .stroke(egui::Stroke::new(1.0_f32, palette::BORDER))
                     .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
             )
             .show(ctx, |ui| {
@@ -2565,7 +2566,7 @@ impl eframe::App for BotApp {
                         let btn = egui::Button::new(egui::RichText::new(label).color(fg).strong())
                             .fill(fill)
                             .stroke(if active {
-                                egui::Stroke::new(1.0, palette::BORDER)
+                                egui::Stroke::new(1.0_f32, palette::BORDER)
                             } else {
                                 egui::Stroke::NONE
                             })
