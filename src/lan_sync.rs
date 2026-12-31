@@ -1,11 +1,12 @@
-use crate::{now_ms, AccessMode, Backend, QueueItem, QueueStatus};
+use crate::{data_dir, now_ms, safe_filename, AccessMode, Backend, QueueItem, QueueStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io::{Read, Seek, SeekFrom},
     net::UdpSocket,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::{
@@ -18,6 +19,7 @@ pub const DEFAULT_SYNC_PORT: u16 = 17845;
 pub const DISCOVERY_PORT: u16 = 17846;
 const DISCOVERY_MAGIC: &str = "TIKTOK_MP3_DISCOVER_V1";
 const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024; // 2 MB limit
+const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024; // 64 MB for MP3 uploads from phone
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -58,6 +60,12 @@ pub struct SafeSyncConfig {
     pub reply_status: bool,
     pub access_mode: String,
     pub access_list: String,
+    #[serde(default = "default_find_full_track")]
+    pub find_full_track: bool,
+}
+
+fn default_find_full_track() -> bool {
+    true
 }
 
 /// Instant local LAN IPv4 discovery (UDP route lookup, sends zero packets).
@@ -123,8 +131,14 @@ pub fn merge_queue_items(local: &mut Vec<QueueItem>, incoming: Vec<QueueItem>) -
                 } else {
                     rem.local_path.clone()
                 };
+                let keep_full_path = if rem.full_track_path.is_empty() && !cur.full_track_path.is_empty() {
+                    cur.full_track_path.clone()
+                } else {
+                    rem.full_track_path.clone()
+                };
                 *cur = rem;
                 cur.local_path = keep_local_path;
+                cur.full_track_path = keep_full_path;
                 changed += 1;
             }
         } else {
@@ -253,7 +267,12 @@ async fn read_http_request(
         }
     }
 
-    if content_len > MAX_REQUEST_BYTES {
+    let body_limit = if method == "POST" && path == "/api/v1/blobs" {
+        MAX_BLOB_BYTES
+    } else {
+        MAX_REQUEST_BYTES
+    };
+    if content_len > body_limit {
         return None;
     }
 
@@ -264,7 +283,7 @@ async fn read_http_request(
             break;
         }
         body.extend_from_slice(&chunk[..n]);
-        if body.len() > MAX_REQUEST_BYTES {
+        if body.len() > body_limit {
             return None;
         }
     }
@@ -469,6 +488,7 @@ async fn handle_conn(backend: Arc<Backend>, mut stream: TcpStream) -> Result<(),
                 reply_status: cfg.reply_status,
                 access_mode: access_mode_to_str(&cfg.access_mode).to_string(),
                 access_list: cfg.access_list,
+                find_full_track: cfg.find_full_track,
             };
             let out = serde_json::to_string(&safe).unwrap_or_else(|_| "{}".to_string());
             write_json(&mut stream, 200, "OK", &out).await;
@@ -484,6 +504,7 @@ async fn handle_conn(backend: Arc<Backend>, mut stream: TcpStream) -> Result<(),
             next.reply_status = incoming.reply_status;
             next.access_mode = str_to_access_mode(&incoming.access_mode);
             next.access_list = incoming.access_list;
+            next.find_full_track = incoming.find_full_track;
             backend.save_config(next);
             backend.log("LAN Sync: применены безопасные настройки с телефона (токены не затронуты).");
             write_json(&mut stream, 200, "OK", r#"{"ok":true}"#).await;
@@ -512,6 +533,7 @@ async fn handle_conn(backend: Arc<Backend>, mut stream: TcpStream) -> Result<(),
                 s.lan_last_peer = peer_label;
                 s.lan_last_sync_ms = now_ms();
             }
+            backend.trigger_full_track_sweep();
             let out = serde_json::to_string(&SyncResponse {
                 protocol_version: PROTOCOL_VERSION,
                 server_time_ms: now_ms(),
@@ -520,6 +542,80 @@ async fn handle_conn(backend: Arc<Backend>, mut stream: TcpStream) -> Result<(),
                 items: merged_items,
             })
             .unwrap_or_else(|_| "{}".to_string());
+            write_json(&mut stream, 200, "OK", &out).await;
+        }
+        ("POST", "/api/v1/blobs") => {
+            let hash = headers
+                .get("x-blob-sha256")
+                .map(|s| s.to_lowercase())
+                .unwrap_or_default();
+            if !is_valid_sha256(&hash) {
+                write_json(&mut stream, 400, "Bad Request", r#"{"error":"invalid sha256 header"}"#).await;
+                return Ok(());
+            }
+            let actual = hex::encode(Sha256::digest(&body));
+            if actual != hash {
+                write_json(&mut stream, 400, "Bad Request", r#"{"error":"sha256 mismatch"}"#).await;
+                return Ok(());
+            }
+            let existing = backend
+                .disk
+                .lock()
+                .unwrap()
+                .saved_hashes
+                .get(&hash)
+                .cloned()
+                .filter(|p| Path::new(p).exists());
+            let path_s = if let Some(p) = existing {
+                p
+            } else {
+                let raw_name = headers
+                    .get("x-blob-name")
+                    .cloned()
+                    .unwrap_or_else(|| format!("{}.mp3", &hash[..12]));
+                let stem = raw_name.trim_end_matches(".mp3").to_string();
+                let base = safe_filename(&stem);
+                let dir = if cfg.save_dir.trim().is_empty() {
+                    data_dir().join("blobs")
+                } else {
+                    PathBuf::from(&cfg.save_dir)
+                };
+                if std::fs::create_dir_all(&dir).is_err() {
+                    write_json(&mut stream, 500, "Internal Server Error", r#"{"error":"cannot create dir"}"#).await;
+                    return Ok(());
+                }
+                let mut dest = dir.join(format!("{}.mp3", base));
+                let mut idx = 2;
+                while dest.exists() {
+                    dest = dir.join(format!("{} ({}).mp3", base, idx));
+                    idx += 1;
+                }
+                if std::fs::write(&dest, &body).is_err() {
+                    write_json(&mut stream, 500, "Internal Server Error", r#"{"error":"write failed"}"#).await;
+                    return Ok(());
+                }
+                dest.to_string_lossy().to_string()
+            };
+            backend
+                .disk
+                .lock()
+                .unwrap()
+                .saved_hashes
+                .insert(hash.clone(), path_s.clone());
+            backend.persist_state();
+            {
+                let mut q = backend.queue.lock().unwrap();
+                for it in q.iter_mut() {
+                    if it.deleted_at_ms == 0 && it.full_track_sha256 == hash {
+                        it.full_track_path = path_s.clone();
+                        it.full_track_status = "done".to_string();
+                        it.updated_at_ms = now_ms();
+                    }
+                }
+            }
+            backend.persist_queue();
+            backend.log(format!("LAN Sync: принят MP3 с телефона ({} КБ)", body.len() / 1024));
+            let out = json!({"ok": true, "sha256": hash, "path": path_s}).to_string();
             write_json(&mut stream, 200, "OK", &out).await;
         }
         ("POST", "/api/v1/command") => {

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod full_track;
 mod lan_sync;
 
 use chrono::Local;
@@ -16,7 +17,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -146,6 +147,26 @@ struct QueueItem {
     deleted_at_ms: i64,
     #[serde(default = "default_origin_device")]
     origin_device: String,
+    // v1.1 parity with Android QueueStore.kt (history fields)
+    #[serde(default)]
+    downloaded_at_ms: i64,
+    #[serde(default)]
+    file_uri: String,
+    // v1.1 Full-track pipeline (camelCase parity with Android)
+    #[serde(default)]
+    official_duration_sec: i32,
+    #[serde(default)]
+    full_track_status: String,
+    #[serde(default)]
+    full_track_source: String,
+    #[serde(default)]
+    full_track_sha256: String,
+    #[serde(default)]
+    full_track_path: String,
+    #[serde(default)]
+    full_track_duration_sec: i32,
+    #[serde(default)]
+    full_track_note: String,
 }
 
 fn default_origin_device() -> String {
@@ -195,6 +216,8 @@ struct BotConfig {
     access_list: String,
     #[serde(default = "default_true")]
     recognize_tracks: bool,
+    #[serde(default = "default_true")]
+    find_full_track: bool,
     #[serde(default = "default_true")]
     reply_status: bool,
     #[serde(default = "default_audd_token")]
@@ -250,6 +273,7 @@ impl Default for BotConfig {
             access_mode: AccessMode::All,
             access_list: String::new(),
             recognize_tracks: true,
+            find_full_track: true,
             reply_status: true,
             audd_token: DEFAULT_AUDD_TOKEN.to_string(),
             github_repo: String::new(),
@@ -378,9 +402,10 @@ struct Backend {
     user_locks: Mutex<HashMap<String, Arc<TokioMutex<()>>>>,
     audd_cooldown_until: Mutex<f64>,
     batch_lock: Arc<TokioMutex<()>>,
+    full_sweep_busy: Arc<AtomicBool>,
 }
 
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     let base = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
@@ -529,7 +554,7 @@ fn humanize_error(err: &str) -> &'static str {
     }
 }
 
-fn safe_filename(name: &str) -> String {
+pub(crate) fn safe_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {
@@ -784,6 +809,7 @@ impl Backend {
             user_locks: Mutex::new(HashMap::new()),
             audd_cooldown_until: Mutex::new(0.0),
             batch_lock: Arc::new(TokioMutex::new(())),
+            full_sweep_busy: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1666,6 +1692,15 @@ impl Backend {
                                 updated_at_ms: ts,
                                 deleted_at_ms: 0,
                                 origin_device: "windows".to_string(),
+                                downloaded_at_ms: 0,
+                                file_uri: String::new(),
+                                official_duration_sec: 0,
+                                full_track_status: String::new(),
+                                full_track_source: String::new(),
+                                full_track_sha256: String::new(),
+                                full_track_path: String::new(),
+                                full_track_duration_sec: 0,
+                                full_track_note: String::new(),
                             };
                             let item_id = item.id.clone();
                             self.queue_add(item);
@@ -1848,6 +1883,7 @@ impl Backend {
             let mut artist = item.artist.clone();
             let mut album = item.album.clone();
             let mut markup: Option<Value> = None;
+            let mut recognized = false;
 
             if cfg.recognize_tracks {
                 let cooldown = *self.audd_cooldown_until.lock().unwrap();
@@ -1879,6 +1915,7 @@ impl Backend {
                             }
                             markup = Some(build_buttons(&artist, &title, &m.apple_url, &m.spotify_url));
                             self.disk.lock().unwrap().recognized_hits += 1;
+                            recognized = true;
                             self.log(format!(
                                 "[#{}] AudD распознал: {} — {}",
                                 item.job_id, artist, title
@@ -2033,6 +2070,9 @@ impl Backend {
                 it.error_note.clear();
             });
             self.log(format!("[#{}] Отправлено в Telegram", item.job_id));
+            if cfg.find_full_track && recognized {
+                self.process_full_track(item_id.clone()).await;
+            }
             Ok(())
         }
         .await;
@@ -2073,6 +2113,145 @@ impl Backend {
             }
         }
         self.persist_state();
+    }
+
+    async fn fetch_official_duration_sec(&self, artist: &str, title: &str) -> i32 {
+        let query = format!("{} {}", artist, title).trim().to_string();
+        if query.is_empty() || title.eq_ignore_ascii_case("TikTok Audio") {
+            return 0;
+        }
+        let url = format!(
+            "https://itunes.apple.com/search?term={}&media=music&limit=1",
+            urlencoding::encode(&query)
+        );
+        let res: Result<i32, String> = async {
+            let resp = self.http.get(&url).send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Ok(0);
+            }
+            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+            let ms = v
+                .get("results")
+                .and_then(|r| r.as_array())
+                .and_then(|a| a.first())
+                .and_then(|t| t.get("trackTimeMillis"))
+                .and_then(|m| m.as_i64())
+                .unwrap_or(0);
+            Ok((ms / 1000).max(0) as i32)
+        }
+        .await;
+        res.unwrap_or(0)
+    }
+
+    async fn process_full_track(&self, item_id: String) {
+        let Some(item) = self
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|x| x.id == item_id && x.deleted_at_ms == 0)
+            .cloned()
+        else {
+            return;
+        };
+        let cfg = self.config.lock().unwrap().clone();
+        if !cfg.find_full_track || item.artist.trim().is_empty() || item.title.trim().is_empty() {
+            return;
+        }
+        if item.full_track_status == "done" {
+            return;
+        }
+        if item.full_track_status == "searching" && now_ms() - item.updated_at_ms < 10 * 60 * 1000 {
+            return;
+        }
+        self.queue_update(&item_id, |it| {
+            it.full_track_status = "searching".to_string();
+            it.full_track_note.clear();
+        });
+        let mut official = item.official_duration_sec;
+        if official <= 0 {
+            official = self.fetch_official_duration_sec(&item.artist, &item.title).await;
+            if official > 0 {
+                self.queue_update(&item_id, |it| it.official_duration_sec = official);
+            }
+        }
+        let dest = if cfg.save_dir.trim().is_empty() {
+            data_dir().join("full")
+        } else {
+            PathBuf::from(&cfg.save_dir)
+        };
+        let logger = |m: String| self.log(m);
+        match full_track::find_and_download(
+            &self.http,
+            &item.artist,
+            &item.title,
+            official,
+            &dest,
+            &item.job_id,
+            &logger,
+        )
+        .await
+        {
+            Ok(out) => {
+                let path_s = out.path.to_string_lossy().to_string();
+                self.disk
+                    .lock()
+                    .unwrap()
+                    .saved_hashes
+                    .insert(out.sha256.clone(), path_s.clone());
+                let source = out.source.clone();
+                let sha = out.sha256.clone();
+                let dur = out.duration_sec;
+                let path_for_q = path_s.clone();
+                self.queue_update(&item_id, |it| {
+                    it.full_track_status = "done".to_string();
+                    it.full_track_source = source;
+                    it.full_track_sha256 = sha;
+                    it.full_track_path = path_for_q;
+                    it.full_track_duration_sec = dur;
+                    it.full_track_note.clear();
+                });
+                self.log(format!(
+                    "[#{}] Полная версия сохранена ({}): {}",
+                    item.job_id,
+                    out.source,
+                    out.path.display()
+                ));
+            }
+            Err(e) => {
+                self.queue_update(&item_id, |it| {
+                    it.full_track_status = "not_found".to_string();
+                    it.full_track_note = e.clone();
+                });
+                self.log(format!("[#{}] Полная версия не найдена: {}", item.job_id, e));
+            }
+        }
+        self.persist_state();
+    }
+
+    fn trigger_full_track_sweep(self: &Arc<Self>) {
+        if self.full_sweep_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = self.clone();
+        self.rt.spawn(async move {
+            let ids: Vec<String> = this
+                .active_queue_items()
+                .into_iter()
+                .filter(|it| {
+                    (it.full_track_status == "pending"
+                        || (it.full_track_status == "searching"
+                            && now_ms() - it.updated_at_ms > 10 * 60 * 1000))
+                        && !it.artist.trim().is_empty()
+                        && !it.title.trim().is_empty()
+                })
+                .map(|it| it.id)
+                .collect();
+            for id in ids {
+                this.process_full_track(id).await;
+            }
+            this.full_sweep_busy.store(false, Ordering::SeqCst);
+        });
     }
 
     fn check_updates(self: &Arc<Self>) {
@@ -2453,6 +2632,15 @@ impl BotApp {
         }
         if cfg.auto_start && !cfg.bot_token.is_empty() {
             backend.start_bot();
+        }
+        {
+            let b = backend.clone();
+            backend.rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(120)).await;
+                    b.trigger_full_track_sweep();
+                }
+            });
         }
 
         let menu = Menu::new();
@@ -3030,6 +3218,27 @@ impl eframe::App for BotApp {
                                                                 palette::GEMINI_LAVENDER,
                                                             );
                                                         }
+                                                        match item.full_track_status.as_str() {
+                                                            "done" => status_chip(
+                                                                ui,
+                                                                "Full ✓",
+                                                                palette::GREEN_BG,
+                                                                palette::GREEN,
+                                                            ),
+                                                            "pending" | "searching" => status_chip(
+                                                                ui,
+                                                                "Full…",
+                                                                palette::BLUE_BG,
+                                                                palette::GEMINI_BLUE,
+                                                            ),
+                                                            "failed" | "not_found" => status_chip(
+                                                                ui,
+                                                                "Full ✗",
+                                                                palette::ELEVATED,
+                                                                palette::MUTED,
+                                                            ),
+                                                            _ => {}
+                                                        }
                                                     },
                                                 );
                                             });
@@ -3168,6 +3377,15 @@ impl eframe::App for BotApp {
                                     .checkbox(
                                         &mut self.cfg.recognize_tracks,
                                         "Распознавать трек (AudD) + кнопки площадок",
+                                    )
+                                    .changed()
+                                {
+                                    self.backend.save_config(self.cfg.clone());
+                                }
+                                if ui
+                                    .checkbox(
+                                        &mut self.cfg.find_full_track,
+                                        "Искать полную версию трека (Zaycev / Musify / Hitmo)",
                                     )
                                     .changed()
                                 {
