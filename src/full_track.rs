@@ -201,7 +201,8 @@ async fn search_generic(
     artist: &str,
     title: &str,
 ) -> Result<Vec<Candidate>, String> {
-    let q = urlencoding::encode(format!("{} {}", artist, title).trim());
+    let query = format!("{} {}", artist, title);
+    let q = urlencoding::encode(query.trim());
     let url = match source {
         "musify" => format!("https://musify.club/search?text={}", q),
         _ => format!("https://hitmo.me/search?q={}", q),
@@ -352,7 +353,7 @@ pub async fn find_and_download(
     official_sec: i32,
     dest_dir: &Path,
     job_id: &str,
-    log: &dyn Fn(String),
+    log: &(dyn Fn(String) + Send + Sync),
 ) -> Result<FullTrackOutcome, String> {
     if title.trim().is_empty() {
         return Err("no title".to_string());

@@ -56,6 +56,8 @@ struct CommandRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SafeSyncConfig {
     pub queue_mode: bool,
+    #[serde(default)]
+    pub auto_process: bool,
     pub recognize_tracks: bool,
     pub reply_status: bool,
     pub access_mode: String,
@@ -484,6 +486,7 @@ async fn handle_conn(backend: Arc<Backend>, mut stream: TcpStream) -> Result<(),
         ("GET", "/api/v1/config") => {
             let safe = SafeSyncConfig {
                 queue_mode: cfg.queue_mode,
+                auto_process: cfg.auto_process,
                 recognize_tracks: cfg.recognize_tracks,
                 reply_status: cfg.reply_status,
                 access_mode: access_mode_to_str(&cfg.access_mode).to_string(),
@@ -500,6 +503,7 @@ async fn handle_conn(backend: Arc<Backend>, mut stream: TcpStream) -> Result<(),
             };
             let mut next = cfg.clone();
             next.queue_mode = incoming.queue_mode;
+            next.auto_process = incoming.auto_process;
             next.recognize_tracks = incoming.recognize_tracks;
             next.reply_status = incoming.reply_status;
             next.access_mode = str_to_access_mode(&incoming.access_mode);

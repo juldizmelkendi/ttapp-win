@@ -2,6 +2,7 @@
 
 mod full_track;
 mod lan_sync;
+mod shazam;
 
 use chrono::Local;
 use eframe::egui;
@@ -167,6 +168,8 @@ struct QueueItem {
     full_track_duration_sec: i32,
     #[serde(default)]
     full_track_note: String,
+    #[serde(default)]
+    recognized: bool,
 }
 
 fn default_origin_device() -> String {
@@ -210,6 +213,8 @@ struct BotConfig {
     minimize_to_tray: bool,
     #[serde(default = "default_true")]
     queue_mode: bool,
+    #[serde(default)]
+    auto_process: bool,
     #[serde(default)]
     access_mode: AccessMode,
     #[serde(default)]
@@ -270,6 +275,7 @@ impl Default for BotConfig {
             win_autostart_enabled: false,
             minimize_to_tray: true,
             queue_mode: true,
+            auto_process: false,
             access_mode: AccessMode::All,
             access_list: String::new(),
             recognize_tracks: true,
@@ -432,7 +438,7 @@ fn now_secs() -> f64 {
         .as_secs_f64()
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -601,6 +607,17 @@ fn hash_file_streaming(path: &Path) -> Result<String, String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+fn is_generic_match(artist: &str, title: &str) -> bool {
+    let s = format!("{} {}", artist, title).to_lowercase();
+    [
+        "sleep", "white noise", "белый шум", "для сна", "звуки дождя", "rain", "relax",
+        "медитаци", "nature", "природ", "asmr", "асмр", "lofi", "лоуфай", "study",
+        "focus", "концентрац", "расслаб", "океан", "waves", "прибой",
+    ]
+    .iter()
+    .any(|k| s.contains(k))
 }
 
 fn read_prefix_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -1667,6 +1684,47 @@ impl Backend {
                     self.log(format!("[#{}] Новая ссылка: {}", job_id, url));
                     match self.fetch_tikwm_rate_limited(url, &job_id).await {
                         Ok(meta) => {
+                            let norm = normalize_tiktok_url(url);
+                            let dup = self
+                                .queue
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .find(|x| x.deleted_at_ms == 0 && x.norm_url == norm)
+                                .map(|x| (x.artist.clone(), x.title.clone()));
+                            if let Some((a, t)) = dup {
+                                self.log(format!("[#{}] Уже в очереди: {} — {}", job_id, a, t));
+                                continue;
+                            }
+                            let mut meta = meta;
+                            let mut recognized = false;
+                            let mut official_sec = 0;
+                            if cfg.recognize_tracks && !meta.audio_url.is_empty() {
+                                if let Some(prefix) = self.download_prefix_bytes(&meta.audio_url, AUDD_PREFIX_BYTES).await {
+                                    if let Some(m) = shazam::recognize(&self.http, prefix).await {
+                                        if !is_generic_match(&m.artist, &m.title) {
+                                            if !m.title.is_empty() {
+                                                meta.title = m.title;
+                                            }
+                                            if !m.artist.is_empty() {
+                                                meta.artist = m.artist;
+                                            }
+                                            if !m.album.is_empty() {
+                                                meta.album = m.album;
+                                            }
+                                            if !m.cover_url.is_empty() {
+                                                meta.cover_url = m.cover_url;
+                                            }
+                                            recognized = true;
+                                            official_sec = self.fetch_official_duration_sec(&meta.artist, &meta.title).await;
+                                            self.log(format!(
+                                                "[#{}] Распознано при сканировании: {} — {}",
+                                                job_id, meta.artist, meta.title
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
                             let ts = now_ms();
                             let item = QueueItem {
                                 id: make_uuid(),
@@ -1676,7 +1734,7 @@ impl Backend {
                                 message_id: msg_id,
                                 sent_message_id: 0,
                                 tiktok_url: url.clone(),
-                                norm_url: normalize_tiktok_url(url),
+                                norm_url: norm,
                                 title: meta.title,
                                 artist: meta.artist,
                                 album: meta.album,
@@ -1694,19 +1752,20 @@ impl Backend {
                                 origin_device: "windows".to_string(),
                                 downloaded_at_ms: 0,
                                 file_uri: String::new(),
-                                official_duration_sec: 0,
+                                official_duration_sec: official_sec,
                                 full_track_status: String::new(),
                                 full_track_source: String::new(),
                                 full_track_sha256: String::new(),
                                 full_track_path: String::new(),
                                 full_track_duration_sec: 0,
                                 full_track_note: String::new(),
+                                recognized,
                             };
                             let item_id = item.id.clone();
                             self.queue_add(item);
                             self.user_record_seen(&user_id, &username, &display_name, 1, 0);
                             added_count += 1;
-                            if !cfg.queue_mode {
+                            if !cfg.queue_mode || cfg.auto_process {
                                 self.process_queue_item(item_id).await;
                             }
                         }
@@ -1878,68 +1937,120 @@ impl Backend {
             fs::write(&tmp_path, &bytes).map_err(|e| e.to_string())?;
             let hash = hash_file_streaming(&tmp_path)?;
 
-            // Recognition via AudD (1.8 MB prefix)
+            // Recognition: Shazam (free) first, AudD fallback; skip if already recognized at scan
             let mut title = item.title.clone();
             let mut artist = item.artist.clone();
             let mut album = item.album.clone();
+            let mut cover_url = item.cover_url.clone();
             let mut markup: Option<Value> = None;
-            let mut recognized = false;
+            let mut recognized = item.recognized;
+            let mut official_sec = item.official_duration_sec;
+            let mut fragment_note = String::new();
 
-            if cfg.recognize_tracks {
-                let cooldown = *self.audd_cooldown_until.lock().unwrap();
-                if now_secs() >= cooldown {
-                    if let Some(sid) = status_msg_id {
-                        let _ = tg_post(
-                            &self.http,
-                            &cfg.bot_token,
-                            "editMessageText",
-                            json!({
-                                "chat_id": item.chat_id,
-                                "message_id": sid,
-                                "text": "🎧 Определяю название трека..."
-                            }),
-                        )
-                        .await;
+            if cfg.recognize_tracks && !item.recognized {
+                if let Some(sid) = status_msg_id {
+                    let _ = tg_post(
+                        &self.http,
+                        &cfg.bot_token,
+                        "editMessageText",
+                        json!({
+                            "chat_id": item.chat_id,
+                            "message_id": sid,
+                            "text": "🎧 Определяю название трека..."
+                        }),
+                    )
+                    .await;
+                }
+                let prefix = read_prefix_bytes(&tmp_path, AUDD_PREFIX_BYTES).unwrap_or_default();
+                if let Some(m) = shazam::recognize(&self.http, prefix.clone()).await {
+                    if !is_generic_match(&m.artist, &m.title) {
+                        if !m.artist.is_empty() {
+                            artist = m.artist;
+                        }
+                        if !m.title.is_empty() {
+                            title = m.title;
+                        }
+                        if !m.album.is_empty() {
+                            album = m.album;
+                        }
+                        if !m.cover_url.is_empty() {
+                            cover_url = m.cover_url;
+                        }
+                        markup = Some(build_buttons(&artist, &title, &m.apple_url, &m.spotify_url));
+                        self.disk.lock().unwrap().recognized_hits += 1;
+                        recognized = true;
+                        self.log(format!(
+                            "[#{}] Shazam распознал: {} — {}",
+                            item.job_id, artist, title
+                        ));
                     }
-                    let prefix = read_prefix_bytes(&tmp_path, AUDD_PREFIX_BYTES).unwrap_or_default();
-                    match recognize_audd_bytes(&self.http, prefix, &cfg.audd_token).await {
-                        Ok(Some(m)) => {
-                            if !m.artist.is_empty() {
-                                artist = m.artist;
-                            }
-                            if !m.title.is_empty() {
-                                title = m.title;
-                            }
-                            if !m.album.is_empty() {
-                                album = m.album;
-                            }
-                            markup = Some(build_buttons(&artist, &title, &m.apple_url, &m.spotify_url));
-                            self.disk.lock().unwrap().recognized_hits += 1;
-                            recognized = true;
-                            self.log(format!(
-                                "[#{}] AudD распознал: {} — {}",
-                                item.job_id, artist, title
-                            ));
-                        }
-                        Ok(None) => {
-                            self.log(format!("[#{}] AudD: совпадений не найдено", item.job_id));
-                        }
-                        Err(e) => {
-                            self.log(format!("[#{}] AudD ошибка: {}", item.job_id, e));
-                            let low = e.to_lowercase();
-                            if ["limit", "quota", "daily", "invalid", "token", "901", "900"]
-                                .iter()
-                                .any(|k| low.contains(k))
-                            {
-                                *self.audd_cooldown_until.lock().unwrap() = now_secs() + 3600.0;
+                }
+                if !recognized {
+                    let cooldown = *self.audd_cooldown_until.lock().unwrap();
+                    if now_secs() >= cooldown {
+                        match recognize_audd_bytes(&self.http, prefix, &cfg.audd_token).await {
+                            Ok(Some(m)) => {
+                                if !m.artist.is_empty() {
+                                    artist = m.artist;
+                                }
+                                if !m.title.is_empty() {
+                                    title = m.title;
+                                }
+                                if !m.album.is_empty() {
+                                    album = m.album;
+                                }
+                                markup = Some(build_buttons(&artist, &title, &m.apple_url, &m.spotify_url));
+                                self.disk.lock().unwrap().recognized_hits += 1;
+                                recognized = true;
                                 self.log(format!(
-                                    "[#{}] AudD поставлен на паузу 1ч: {}",
-                                    item.job_id, e
+                                    "[#{}] AudD распознал: {} — {}",
+                                    item.job_id, artist, title
                                 ));
+                            }
+                            Ok(None) => {
+                                self.log(format!("[#{}] AudD: совпадений не найдено", item.job_id));
+                            }
+                            Err(e) => {
+                                self.log(format!("[#{}] AudD ошибка: {}", item.job_id, e));
+                                let low = e.to_lowercase();
+                                if ["limit", "quota", "daily", "invalid", "token", "901", "900"]
+                                    .iter()
+                                    .any(|k| low.contains(k))
+                                {
+                                    *self.audd_cooldown_until.lock().unwrap() = now_secs() + 3600.0;
+                                    self.log(format!(
+                                        "[#{}] AudD поставлен на паузу 1ч: {}",
+                                        item.job_id, e
+                                    ));
+                                }
                             }
                         }
                     }
                 }
+            } else if cfg.recognize_tracks && item.recognized {
+                markup = Some(build_buttons(&artist, &title, "", ""));
+            }
+
+            if recognized {
+                if official_sec <= 0 {
+                    official_sec = self.fetch_official_duration_sec(&artist, &title).await;
+                }
+                if item.duration_sec > 0 && official_sec > 0 && official_sec - item.duration_sec >= 18 {
+                    fragment_note = format!(
+                        "⏱ Фрагмент TikTok ({} из {})",
+                        format_duration(item.duration_sec),
+                        format_duration(official_sec)
+                    );
+                }
+                let (t, a, al, cv) = (title.clone(), artist.clone(), album.clone(), cover_url.clone());
+                self.queue_update(&item_id, |it| {
+                    it.recognized = true;
+                    it.official_duration_sec = official_sec;
+                    it.title = t;
+                    it.artist = a;
+                    it.album = al;
+                    it.cover_url = cv;
+                });
             }
 
             // Save local copy with SHA-256 deduplication
@@ -1981,8 +2092,8 @@ impl Backend {
             }
 
             // Optional cover thumbnail (<= 200 KB)
-            let thumb_bytes = if !item.cover_url.is_empty() {
-                match self.http.get(&item.cover_url).send().await {
+            let thumb_bytes = if !cover_url.is_empty() {
+                match self.http.get(&cover_url).send().await {
                     Ok(r) if r.status().is_success() => r
                         .bytes()
                         .await
@@ -2000,6 +2111,9 @@ impl Backend {
             let mut caption = format!("🎵 <b>{}</b>\n👤 {}", esc_html(&title), esc_html(&artist));
             if !album.is_empty() {
                 caption.push_str(&format!("\n💿 {}", esc_html(&album)));
+            }
+            if !fragment_note.is_empty() {
+                caption.push_str(&format!("\n{}", esc_html(&fragment_note)));
             }
 
             let file_bytes = fs::read(&tmp_path).map_err(|e| e.to_string())?;
@@ -2143,6 +2257,39 @@ impl Backend {
         res.unwrap_or(0)
     }
 
+    async fn download_prefix_bytes(&self, url: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        use futures_util::StreamExt;
+        let resp = self
+            .http
+            .get(url)
+            .header("User-Agent", "Mozilla/5.0")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let mut stream = resp.bytes_stream();
+        let mut out: Vec<u8> = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.ok()?;
+            let need = max_bytes.saturating_sub(out.len());
+            if chunk.len() >= need {
+                out.extend_from_slice(&chunk[..need]);
+                break;
+            }
+            out.extend_from_slice(&chunk);
+            if out.len() >= max_bytes {
+                break;
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
     async fn process_full_track(&self, item_id: String) {
         let Some(item) = self
             .queue
@@ -2227,6 +2374,13 @@ impl Backend {
             }
         }
         self.persist_state();
+    }
+
+    fn trigger_full_track_one(self: &Arc<Self>, item_id: String) {
+        let this = self.clone();
+        self.rt.spawn(async move {
+            this.process_full_track(item_id).await;
+        });
     }
 
     fn trigger_full_track_sweep(self: &Arc<Self>) {
@@ -3166,10 +3320,15 @@ impl eframe::App for BotApp {
                                             ui.horizontal(|ui| {
                                                 ui.vertical(|ui| {
                                                     let dur = format_duration(item.duration_sec);
-                                                    let title_line = if dur.is_empty() {
+                                                    let dur_label = if item.official_duration_sec > item.duration_sec + 18 {
+                                                        format!("{} / {}", dur, format_duration(item.official_duration_sec))
+                                                    } else {
+                                                        dur
+                                                    };
+                                                    let title_line = if dur_label.is_empty() {
                                                         item.title.clone()
                                                     } else {
-                                                        format!("{}  ·  {}", item.title, dur)
+                                                        format!("{}  ·  {}", item.title, dur_label)
                                                     };
                                                     ui.label(
                                                         egui::RichText::new(title_line)
@@ -3284,6 +3443,19 @@ impl eframe::App for BotApp {
                                                     self.backend
                                                         .trigger_download_one(item.id.clone());
                                                 }
+                                                if item.recognized
+                                                    && (item.full_track_status == "not_found"
+                                                        || item.full_track_status == "failed")
+                                                    && ui
+                                                        .add(pill_button(
+                                                            "Full↻",
+                                                            palette::ELEVATED,
+                                                            palette::GEMINI_BLUE,
+                                                        ))
+                                                        .clicked()
+                                                {
+                                                    self.backend.trigger_full_track_one(item.id.clone());
+                                                }
                                                 if !item.local_path.is_empty()
                                                     && Path::new(&item.local_path).exists()
                                                 {
@@ -3386,6 +3558,15 @@ impl eframe::App for BotApp {
                                     .checkbox(
                                         &mut self.cfg.find_full_track,
                                         "Искать полную версию трека (Zaycev / Musify / Hitmo)",
+                                    )
+                                    .changed()
+                                {
+                                    self.backend.save_config(self.cfg.clone());
+                                }
+                                if ui
+                                    .checkbox(
+                                        &mut self.cfg.auto_process,
+                                        "Автопилот: сразу скачивать MP3 и искать полную версию",
                                     )
                                     .changed()
                                 {
