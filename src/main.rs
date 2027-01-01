@@ -36,6 +36,7 @@ const CDN_REFRESH_AGE_MS: i64 = 20 * 60 * 1000;
 const MAX_QUEUE_PERSIST: usize = 150;
 const MAX_THUMB_BYTES: usize = 200 * 1024;
 const AUDD_PREFIX_BYTES: usize = 1_800_000;
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 // ── Дія × YouTube Dark × Google Gemini Palette ────────────────────────────────
 mod palette {
@@ -170,6 +171,9 @@ struct QueueItem {
     full_track_note: String,
     #[serde(default)]
     recognized: bool,
+    // v1.3 per-source full-track status: "zaycev:absent;soundcloud:ok;..."
+    #[serde(default)]
+    full_track_attempts: String,
 }
 
 fn default_origin_device() -> String {
@@ -239,6 +243,11 @@ struct BotConfig {
     lan_sync_port: u16,
     #[serde(default = "make_sync_token")]
     lan_sync_token: String,
+    // v1.3: optional self-hosted cobalt instance (YouTube -> MP3 for full tracks)
+    #[serde(default)]
+    cobalt_api_url: String,
+    #[serde(default)]
+    cobalt_api_key: String,
 }
 
 fn default_sync_port() -> u16 {
@@ -288,6 +297,8 @@ impl Default for BotConfig {
             lan_sync_enabled: true,
             lan_sync_port: lan_sync::DEFAULT_SYNC_PORT,
             lan_sync_token: make_sync_token(),
+            cobalt_api_url: String::new(),
+            cobalt_api_key: String::new(),
         }
     }
 }
@@ -536,7 +547,12 @@ fn is_allowed(cfg: &BotConfig, chat_id: &str, user_id: &str, username: &str) -> 
 
 fn humanize_error(err: &str) -> &'static str {
     let low = err.to_lowercase();
-    if ["private", "unavailable", "not available", "deleted", "404"]
+    if ["cloudflare", "captcha", "403", "html", "блокир"]
+        .iter()
+        .any(|k| low.contains(k))
+    {
+        "Сервис TikTok временно блокирует запросы с этого подключения. Попробуй через минуту."
+    } else if ["private", "unavailable", "not available", "deleted", "404"]
         .iter()
         .any(|k| low.contains(k))
     {
@@ -1248,9 +1264,116 @@ impl Backend {
         }
     }
 
+    /// v1.3: TikTok audio chain: tikwm (2 hosts) -> direct TikTok web page -> clear reasons.
     async fn fetch_tikwm_rate_limited(&self, tiktok_url: &str, job_id: &str) -> Result<TikwmMeta, String> {
+        let mut reasons: Vec<String> = Vec::new();
+        for host in ["www.tikwm.com", "tikwm.com"] {
+            let attempts = if host == "www.tikwm.com" { 3 } else { 2 };
+            match self.fetch_tikwm_host(host, tiktok_url, job_id, attempts).await {
+                Ok(meta) => {
+                    if !reasons.is_empty() {
+                        self.log(format!("[#{}] Аудио получено через запасной источник {}. До этого: {}", job_id, host, reasons.join("; ")));
+                    }
+                    return Ok(meta);
+                }
+                Err(e) => {
+                    reasons.push(format!("{}: {}", host, e));
+                    self.log(format!("[#{}] Источник {} не сработал: {}", job_id, host, e));
+                }
+            }
+        }
+        match self.fetch_tiktok_web_meta(tiktok_url).await {
+            Ok(meta) => {
+                self.log(format!("[#{}] Аудио получено через запасной источник tiktok-web. До этого: {}", job_id, reasons.join("; ")));
+                return Ok(meta);
+            }
+            Err(e) => {
+                reasons.push(format!("tiktok-web: {}", e));
+                self.log(format!("[#{}] Источник tiktok-web не сработал: {}", job_id, e));
+            }
+        }
+        Err(reasons.join("; "))
+    }
+
+    async fn fetch_tiktok_web_meta(&self, tiktok_url: &str) -> Result<TikwmMeta, String> {
+        let resp = self
+            .http
+            .get(tiktok_url)
+            .header("User-Agent", UA)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9,ru;q=0.8")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        let html = resp.text().await.map_err(|e| e.to_string())?;
+        let marker = "__UNIVERSAL_DATA_FOR_REHYDRATION__";
+        let marker_pos = html.find(marker).ok_or_else(|| {
+            if html.to_lowercase().contains("captcha") {
+                "показывает проверку (captcha)".to_string()
+            } else {
+                "страница без данных ролика".to_string()
+            }
+        })?;
+        let after = &html[marker_pos..];
+        let gt = after.find('>').ok_or_else(|| "нет JSON-блока".to_string())?;
+        let rest = &after[gt + 1..];
+        let end = rest.find("</script>").ok_or_else(|| "нет конца JSON-блока".to_string())?;
+        let root: Value = serde_json::from_str(&rest[..end]).map_err(|e| format!("JSON: {}", e))?;
+        let item = root
+            .get("__DEFAULT_SCOPE__")
+            .and_then(|v| v.get("webapp.video-detail"))
+            .and_then(|v| v.get("itemInfo"))
+            .and_then(|v| v.get("itemStruct"))
+            .ok_or_else(|| "ролик удалён или закрыт".to_string())?;
+        let music = item.get("music").cloned().unwrap_or(Value::Null);
+        let video = item.get("video").cloned().unwrap_or(Value::Null);
+        let author = item.get("author").cloned().unwrap_or(Value::Null);
+        let play_url = music.get("playUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if play_url.is_empty() {
+            return Err("в ролике нет дорожки музыки".to_string());
+        }
+        let title = music
+            .get("title")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| item.get("desc").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()))
+            .unwrap_or("TikTok Audio")
+            .to_string();
+        let artist = music
+            .get("authorName")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| author.get("nickname").and_then(|v| v.as_str()))
+            .unwrap_or("TikTok")
+            .to_string();
+        let cover_url = video
+            .get("cover")
+            .and_then(|v| v.as_str())
+            .or_else(|| music.get("coverLarge").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let duration_sec = video
+            .get("duration")
+            .and_then(|v| v.as_i64())
+            .or_else(|| music.get("duration").and_then(|v| v.as_i64()))
+            .unwrap_or(0) as i32;
+        Ok(TikwmMeta {
+            audio_url: play_url,
+            video_url: String::new(),
+            cover_url,
+            title,
+            artist,
+            album: String::new(),
+            duration_sec,
+        })
+    }
+
+    async fn fetch_tikwm_host(&self, host: &str, tiktok_url: &str, job_id: &str, max_attempts: usize) -> Result<TikwmMeta, String> {
         let mut last_err = "tikwm error".to_string();
-        for attempt in 0..3 {
+        for attempt in 0..max_attempts {
             // Global rate limiter: >= 1.5s between calls
             {
                 let mut last = self.tikwm_limiter.lock().await;
@@ -1265,17 +1388,26 @@ impl Backend {
             }
 
             let api_url = format!(
-                "https://www.tikwm.com/api/?url={}",
+                "https://{}/api/?url={}",
+                host,
                 urlencoding::encode(tiktok_url)
             );
             let res: Result<TikwmMeta, String> = async {
                 let resp = self
                     .http
                     .get(&api_url)
+                    .header("User-Agent", "Mozilla/5.0")
                     .send()
                     .await
                     .map_err(|e| e.to_string())?;
-                let root: Value = resp.json().await.map_err(|e| e.to_string())?;
+                if resp.status().as_u16() == 403 {
+                    return Err("HTTP 403 (блокировка/Cloudflare)".to_string());
+                }
+                let raw = resp.text().await.map_err(|e| e.to_string())?;
+                if raw.trim_start().starts_with('<') {
+                    return Err("вернул HTML вместо JSON (блокировка/Cloudflare)".to_string());
+                }
+                let root: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
                 if root.get("code").and_then(|v| v.as_i64()).unwrap_or(-1) != 0 {
                     return Err(root
                         .get("msg")
@@ -1350,12 +1482,14 @@ impl Backend {
                 Ok(meta) => return Ok(meta),
                 Err(e) => {
                     last_err = e;
-                    if attempt < 2 {
+                    if attempt + 1 < max_attempts {
                         let backoff_ms = if attempt == 0 { 1800 } else { 3600 };
                         self.log(format!(
-                            "[#{}] tikwm повтор {}/3 через {}мс: {}",
+                            "[#{}] {} повтор {}/{} через {}мс: {}",
                             job_id,
+                            host,
                             attempt + 2,
+                            max_attempts,
                             backoff_ms,
                             last_err
                         ));
@@ -1760,6 +1894,7 @@ impl Backend {
                                 full_track_duration_sec: 0,
                                 full_track_note: String::new(),
                                 recognized,
+                                full_track_attempts: String::new(),
                             };
                             let item_id = item.id.clone();
                             self.queue_add(item);
@@ -1781,7 +1916,13 @@ impl Backend {
                                     "sendMessage",
                                     json!({
                                         "chat_id": chat_id,
-                                        "text": format!("⚠️ {}", humanize_error(&e)),
+                                        "text": format!(
+                                            "⚠️ Не получилось прочитать ролик.\n{}\nПричина: {}\n\n🔗 {}\nКод обращения: #{}",
+                                            humanize_error(&e),
+                                            e.chars().take(200).collect::<String>(),
+                                            url,
+                                            job_id
+                                        ),
                                         "reply_to_message_id": msg_id
                                     }),
                                 )
@@ -2220,7 +2361,7 @@ impl Backend {
                     "sendMessage",
                     json!({
                         "chat_id": item.chat_id,
-                        "text": format!("⚠️ {}", friendly)
+                        "text": format!("⚠️ {}\nПричина: {}", friendly, e.chars().take(200).collect::<String>())
                     }),
                 )
                 .await;
@@ -2328,7 +2469,7 @@ impl Backend {
             PathBuf::from(&cfg.save_dir)
         };
         let logger = |m: String| self.log(m);
-        match full_track::find_and_download(
+        let lookup = full_track::find_and_download(
             &self.http,
             &item.artist,
             &item.title,
@@ -2336,9 +2477,12 @@ impl Backend {
             &dest,
             &item.job_id,
             &logger,
+            &cfg.cobalt_api_url,
+            &cfg.cobalt_api_key,
         )
-        .await
-        {
+        .await;
+        let attempts = lookup.attempts.clone();
+        match lookup.outcome {
             Ok(out) => {
                 let path_s = out.path.to_string_lossy().to_string();
                 self.disk
@@ -2357,6 +2501,7 @@ impl Backend {
                     it.full_track_path = path_for_q;
                     it.full_track_duration_sec = dur;
                     it.full_track_note.clear();
+                    it.full_track_attempts = attempts;
                 });
                 self.log(format!(
                     "[#{}] Полная версия сохранена ({}): {}",
@@ -2366,9 +2511,11 @@ impl Backend {
                 ));
             }
             Err(e) => {
+                let attempts_err = attempts.clone();
                 self.queue_update(&item_id, |it| {
                     it.full_track_status = "not_found".to_string();
                     it.full_track_note = e.clone();
+                    it.full_track_attempts = attempts_err;
                 });
                 self.log(format!("[#{}] Полная версия не найдена: {}", item.job_id, e));
             }
@@ -3614,6 +3761,37 @@ impl eframe::App for BotApp {
                                         self.show_audd_token = !self.show_audd_token;
                                     }
                                 });
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new("Cobalt API URL (YouTube-фallback для полных треков, необязательно)")
+                                        .size(12.0)
+                                        .color(palette::MUTED),
+                                );
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.cfg.cobalt_api_url)
+                                            .desired_width(ui.available_width())
+                                            .hint_text("https://cobalt.твой-домен"),
+                                    )
+                                    .changed()
+                                {
+                                    self.backend.save_config(self.cfg.clone());
+                                }
+                                ui.label(
+                                    egui::RichText::new("Cobalt API ключ (необязательно)")
+                                        .size(12.0)
+                                        .color(palette::MUTED),
+                                );
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.cfg.cobalt_api_key)
+                                            .password(true)
+                                            .desired_width(ui.available_width()),
+                                    )
+                                    .changed()
+                                {
+                                    self.backend.save_config(self.cfg.clone());
+                                }
                             });
 
                             ui.add_space(8.0);
